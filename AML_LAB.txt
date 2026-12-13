@@ -63,7 +63,7 @@ models = {
     "LinearRegression":LinearRegression(),
     "Ridge":Ridge(alpha=1.0),
     "Lasso":Lasso(alpha=100),
-    "ElasticNet":ElasticNet(alpha=100,l1_ratio=0.5)
+    "ElasticNet":ElasticNet(alpha=0.1,l1_ratio=0.5)
 }
 
 coefficients = {}
@@ -401,7 +401,6 @@ plt.show()
 
 
 !pip install hmmlearn
-!conda install -c conda-forge hmmlearn -y
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -464,7 +463,7 @@ plot_matrix(model.emissionprob_, states, observations, "Emission Probabilities")
 # EXPERIMENT06
 
 
-pip install mlflow
+!pip install mlflow
 
 
 import logging
@@ -649,6 +648,7 @@ print("Path to dataset files:", path)
 
 
 import os
+import pandas as pd
 data = pd.read_csv(os.path.join(path, "Iris.csv"))
 
 import seaborn as sns
@@ -724,7 +724,7 @@ import lightgbm as lgb
 from catboost import CatBoostClassifier
 
 data = pd.read_csv(os.path.join(path, "breast-cancer.csv"))
-X = data.drop('diagnosis', axis=1)
+X = data.drop(['diagnosis', 'id'], axis=1)  # id is a patient number, not a feature
 y = data['diagnosis']
 
 encoder = LabelEncoder()
@@ -733,7 +733,7 @@ X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_
 
 models = {
     "GradientBoosting": GradientBoostingClassifier(random_state=42),
-    "XGBoost": xgb.XGBClassifier(eval_metric="logloss", random_state=42, use_label_encoder=False),
+    "XGBoost": xgb.XGBClassifier(eval_metric="logloss", random_state=42),
     "LightGBM": lgb.LGBMClassifier(random_state=42),
     "CatBoost": CatBoostClassifier(verbose=0, random_state=42)
 }
@@ -803,7 +803,6 @@ plt.figure(figsize=(7, 5))
 plt.scatter(df_results["Train Time (s)"], df_results["Accuracy"], s=100)
 for i, row in df_results.iterrows():
     plt.text(row["Train Time (s)"], row["Accuracy"], row["Model"], fontsize=9, ha="right")
-plt.sidebar_label = "Model"
 plt.xlabel("Training Time (s)")
 plt.ylabel("Accuracy")
 plt.title("Runtime vs Accuracy")
@@ -839,7 +838,16 @@ plt.title("Sigma Trace")
 plt.tight_layout()
 plt.show()
 
-print(f"Estimeated Mu {np.mean(mu_samples) : .2f}, Sigma {np.mean(sigma_samples) : .2f}")
+print(f"Estimated Mu {np.mean(mu_samples) : .2f}, Sigma {np.mean(sigma_samples) : .2f}")
+
+# Convergence diagnostics (first 500 samples dropped as burn-in)
+for name, samples in [("Mu", mu_samples), ("Sigma", sigma_samples)]:
+  s = np.array(samples[500:])
+  low, high = np.percentile(s, [2.5, 97.5])
+  lag1 = np.corrcoef(s[:-1], s[1:])[0, 1]
+  half = len(s) // 2
+  print(f"{name}: mean {s.mean():.2f}, 95% interval [{low:.2f}, {high:.2f}], "
+        f"lag-1 autocorrelation {lag1:.3f}, half means {s[:half].mean():.2f} / {s[half:].mean():.2f}")
 
 
 # EXPERIMENT12 : Apply SHAP for interpretability on a Random Forest Model trained with UCI repository
@@ -859,7 +867,7 @@ print("Path to dataset files:", path)
 
 data = pd.read_csv(os.path.join(path, "breast-cancer.csv"))
 
-X = data.drop('diagnosis', axis=1)
+X = data.drop(['diagnosis', 'id'], axis=1)  # id is a patient number, not a feature
 
 y = data['diagnosis']
 
@@ -869,7 +877,7 @@ y = encoder.fit_transform(y)
 model = RandomForestClassifier(random_state=0).fit(X, y)
 
 explainer = shap.TreeExplainer(model)
-shap_vals = explainer.shap_values(X)[1]  # Class 1
+shap_vals = explainer.shap_values(X)[:, :, 1]  # all samples, all features, class 1
 shap_importance = abs(shap_vals).mean(axis=0)
 
 for f, w in sorted(zip(X.columns, shap_importance), key=lambda x: -x[1]):
@@ -887,13 +895,10 @@ y=data.target
 
 model=RandomForestClassifier(random_state=0).fit(x,y)
 explainer=shap.TreeExplainer(model)
-shap_vals=explainer.shap_values(x)[1]
+shap_vals=explainer.shap_values(x)[:, :, 1]
 shap_imp=abs(shap_vals).mean(axis=0)
 for f,w in sorted(zip(x.columns,shap_imp),key=lambda x:-x[1]):
   print(f"{f}: {w:.4f}")
-
-
-!curl https://raw.githubusercontent.com/GamerBhai02/GamerBhai02/main/genai.txt
 
 
 import mlflow
@@ -933,6 +938,3 @@ with mlflow.start_run():
     print("R2 Score:", r2)
 
 print("Training completed!")
-
-
-!pip install mlflow
