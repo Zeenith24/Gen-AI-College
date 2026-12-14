@@ -107,10 +107,6 @@ plt.show()
 # EXPERIMENT02
 
 
-import kagglehub
-path = kagglehub.dataset_download("saurabh00007/iriscsv")
-print("Path to dataset files:", path)
-
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -122,7 +118,10 @@ from sklearn.metrics import accuracy_score, confusion_matrix
 
 import time
 
-iris = pd.read_csv(os.path.join(path,"iris.csv"))
+from sklearn.datasets import load_iris  # built in, no iris.csv needed
+d = load_iris()
+iris = pd.DataFrame(d.data, columns=['sepal.length', 'sepal.width', 'petal.length', 'petal.width'])
+iris['variety'] = np.array(['Setosa', 'Versicolor', 'Virginica'])[d.target]
 
 iris = iris[iris['variety'].isin(['Setosa', 'Versicolor'])]
 
@@ -335,7 +334,10 @@ import matplotlib.pyplot as plt
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.model_selection import GridSearchCV, validation_curve
 
-data = pd.read_csv("iris.csv")
+from sklearn.datasets import load_iris  # built in, no iris.csv needed
+d = load_iris()
+data = pd.DataFrame(d.data, columns=['sepal.length', 'sepal.width', 'petal.length', 'petal.width'])
+data['variety'] = np.array(['Setosa', 'Versicolor', 'Virginica'])[d.target]
 
 X = data[
     ['sepal.length',
