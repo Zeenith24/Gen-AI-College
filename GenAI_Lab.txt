@@ -1,0 +1,377 @@
+# ======================================================================
+# Experiment 1: News summarization with BART, scored with ROUGE
+# ======================================================================
+!pip install -q transformers datasets rouge-score
+
+import torch, pandas as pd
+from datasets import load_dataset
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+from rouge_score import rouge_scorer
+
+data = load_dataset("S3IC/cnn_dailymail", split="train")
+name = "facebook/bart-large-cnn"
+device = "cuda" if torch.cuda.is_available() else "cpu"
+tokenizer = AutoTokenizer.from_pretrained(name)
+model = AutoModelForSeq2SeqLM.from_pretrained(name).to(device).eval()
+scorer = rouge_scorer.RougeScorer(["rouge1", "rouge2", "rougeL"], use_stemmer=True)
+
+rows = []
+for i in range(5):
+    article, ref = data[i]["article"], data[i]["highlights"]
+    inputs = tokenizer(article, max_length=512, truncation=True, return_tensors="pt").to(device)
+    ids = model.generate(**inputs, max_length=100, min_length=20, num_beams=4, no_repeat_ngram_size=3)
+    summary = tokenizer.decode(ids[0], skip_special_tokens=True)
+    print(f"\nARTICLE {i+1}\nGENERATED: {summary}\nREFERENCE: {ref}")
+    rows.append({k: v.fmeasure for k, v in scorer.score(ref, summary).items()})
+
+df = pd.DataFrame(rows)
+print(df, "\n\nAverage:\n", df.mean(), sep="")
+df.to_csv("summarization_results.csv", index=False)
+
+
+# ======================================================================
+# Experiment 2: Sentiment analysis of IMDB reviews (upload the IMDB CSV to Colab first)
+# ======================================================================
+!pip install -q transformers pandas
+
+import glob
+import pandas as pd
+from transformers import pipeline
+
+df = pd.read_csv(glob.glob("IMDB*.csv")[0], engine="python", on_bad_lines="skip")
+model = pipeline("sentiment-analysis", model="distilbert-base-uncased-finetuned-sst-2-english")
+
+for i in range(5):
+    review = df.iloc[i]["review"]
+    pred = model(review[:512])[0]
+    print(f"\nReview {i+1}: {review[:100]}...")
+    print(f"Actual: {df.iloc[i]['sentiment'].upper()} | Predicted: {pred['label']} | Confidence: {pred['score']:.4f}")
+
+
+# ======================================================================
+# Experiment 3: Biomedical question answering over PubMed
+# ======================================================================
+!pip install -q biopython scikit-learn transformers
+
+from Bio import Entrez
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+
+Entrez.email = "your_email@example.com"  # PubMed asks for one
+
+def abstracts(query, n=5):
+    ids = Entrez.read(Entrez.esearch(db="pubmed", term=query, retmax=n))["IdList"]
+    if not ids:
+        return []
+    records = Entrez.read(Entrez.efetch(db="pubmed", id=ids, retmode="xml"))["PubmedArticle"]
+    articles = [r["MedlineCitation"]["Article"] for r in records]
+    return [" ".join(a["Abstract"]["AbstractText"]) for a in articles if "Abstract" in a]
+
+name = "google/flan-t5-base"
+tokenizer = AutoTokenizer.from_pretrained(name)
+model = AutoModelForSeq2SeqLM.from_pretrained(name)
+
+question = input("Enter your biomedical question: ") or "What are the risk factors of type 2 diabetes?"
+docs = abstracts(question)
+if not docs:
+    print("No PubMed abstracts found.")
+else:
+    vectorizer = TfidfVectorizer(stop_words="english")
+    sims = cosine_similarity(vectorizer.fit_transform(docs), vectorizer.transform([question]))[:, 0]
+    best = [docs[i] for i in sims.argsort()[::-1][:3]]
+    for i, doc in enumerate(best, 1):
+        print(f"\nDocument {i}: {doc[:400]}...")
+    # question goes first so truncation cannot cut it off
+    prompt = f"Question: {question}\nAnswer the question using this context:\n" + "\n".join(best)
+    inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=512)
+    out = model.generate(**inputs, max_new_tokens=100, num_beams=4)
+    print("\nANSWER:", tokenizer.decode(out[0], skip_special_tokens=True))
+
+
+# ======================================================================
+# Experiment 4: Legal document retrieval and summarization (RAG)
+# ======================================================================
+!pip install -q faiss-cpu sentence-transformers transformers
+
+import faiss
+from sentence_transformers import SentenceTransformer
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+
+documents = [
+    "Case 1: A contract dispute arose between two parties. The court held that the agreement was valid because both parties had clearly accepted its terms.",
+    "Case 2: A person was accused of negligence after causing an accident. The court explained that negligence requires a duty of care, a breach of that duty, and resulting harm.",
+    "Case 3: A tenant challenged an eviction notice. The court held that the landlord must follow the applicable legal procedure before evicting the tenant.",
+    "Case 4: A company used another company's trademark without permission. The court held that unauthorized use of a protected trademark could amount to infringement.",
+]
+embedder = SentenceTransformer("all-MiniLM-L6-v2")
+vectors = embedder.encode(documents)
+index = faiss.IndexFlatL2(vectors.shape[1])
+index.add(vectors)
+
+name = "google/flan-t5-base"
+tokenizer = AutoTokenizer.from_pretrained(name)
+model = AutoModelForSeq2SeqLM.from_pretrained(name)
+
+question = input("Enter your legal question: ")
+_, ids = index.search(embedder.encode([question]), 2)
+context = "\n".join(documents[i] for i in ids[0])
+print("\nRetrieved:\n" + context)
+
+levels = {"1": "List all the points in one sentence.", "2": "Explain the main facts and the decision."}
+instruction = levels.get(input("Summary level (1 Brief, 2 Moderate, 3 Detailed): "),
+                         "Explain the facts, legal issue and court decision in detail.")
+# google/flan-t5 copies the "Case 2:" label as the answer, so strip the labels
+facts = " ".join(documents[i].split(": ", 1)[1] for i in ids[0])
+prompt = f"Read the text and answer the question.\nText: {facts}\nQuestion: {question}\n{instruction}"
+out = model.generate(**tokenizer(prompt, return_tensors="pt"), max_new_tokens=150)
+print("\nAnswer:", tokenizer.decode(out[0], skip_special_tokens=True))
+
+
+# ======================================================================
+# Experiment 5: Multi-agent travel planner (CrewAI + Groq)
+# ======================================================================
+!pip install -q crewai litellm
+
+import os
+from getpass import getpass
+from crewai import Agent, Task, Crew
+
+if not os.getenv("GROQ_API_KEY"):
+    os.environ["GROQ_API_KEY"] = getpass("Enter Groq API key: ")
+LLM = "groq/openai/gpt-oss-20b"
+
+fields = ["Starting city", "Destination", "Number of days", "Number of travelers", "Budget (Rs)", "Interests"]
+info = "\n".join(f"{f}: {input(f + ': ')}" for f in fields)
+
+jobs = [("Transport Expert", "Suggest affordable transport"),
+        ("Hotel Expert", "Suggest affordable hotels"),
+        ("Activity Expert", "Suggest activities with costs"),
+        ("Travel Planner", "Create a short day-wise itinerary within budget")]
+agents = [Agent(role=r, goal=g, backstory=f"You are a {r}.", llm=LLM) for r, g in jobs]
+tasks = [Task(description=f"{a.goal} for:\n{info}", expected_output="A concise answer.", agent=a) for a in agents]
+
+result = await Crew(agents=agents, tasks=tasks).kickoff_async()
+print("\n===== TRAVEL ITINERARY =====\n", result)
+
+
+# ======================================================================
+# Experiment 6: Fine-tuning DistilBERT with PEFT + LoRA
+# ======================================================================
+!pip install -q transformers datasets peft accelerate
+
+from datasets import load_dataset
+from transformers import AutoTokenizer, AutoModelForSequenceClassification, TrainingArguments, Trainer
+from peft import LoraConfig, get_peft_model
+
+name = "distilbert-base-uncased"
+data = load_dataset("fancyzhx/ag_news")
+tokenizer = AutoTokenizer.from_pretrained(name)
+
+def tokenize(x):
+    return tokenizer(x["text"], padding="max_length", truncation=True, max_length=64)
+
+train, test = (data[split].shuffle(seed=42).select(range(n)).map(tokenize, batched=True)
+               for split, n in [("train", 2000), ("test", 200)])
+
+model = get_peft_model(
+    AutoModelForSequenceClassification.from_pretrained(name, num_labels=4),
+    LoraConfig(r=8, lora_alpha=16, lora_dropout=0.1, target_modules=["q_lin", "v_lin"], task_type="SEQ_CLS"))
+model.print_trainable_parameters()
+
+args = TrainingArguments(output_dir="result", num_train_epochs=3, per_device_train_batch_size=16,
+                         learning_rate=2e-4, save_strategy="no", report_to="none")
+trainer = Trainer(model=model, args=args, train_dataset=train, processing_class=tokenizer)
+trainer.train()
+predicted = trainer.predict(test).predictions.argmax(axis=1)
+
+classes = ["World", "Sports", "Business", "Technology"]
+for row, pred in zip(test.select(range(5)), predicted):
+    print(f"\nText: {row['text']}\nActual: {classes[row['label']]} | Predicted: {classes[pred]}")
+print("\nAccuracy:", (predicted == test.with_format("numpy")["label"]).mean())
+
+
+# ======================================================================
+# Experiment 7: Multi-agent customer support: product, order, payment (CrewAI + Groq)
+# ======================================================================
+!pip install -q crewai litellm
+
+import os
+from getpass import getpass
+from crewai import Agent, Task, Crew
+
+if not os.getenv("GROQ_API_KEY"):
+    os.environ["GROQ_API_KEY"] = getpass("Enter Groq API key: ")
+LLM = "groq/openai/gpt-oss-20b"
+from uuid import uuid4
+
+PRODUCTS = {"wireless headphones": (2499, 10, "2-4 days"),
+            "smart watch": (3999, 5, "3-5 days"),
+            "bluetooth speaker": (1999, 8, "2-4 days")}
+
+request = input(f"Product {list(PRODUCTS)}: ").lower().strip()
+method = input("Payment method (UPI/CARD): ").upper().strip()
+product = next((p for p in PRODUCTS if p in request), None)
+
+if not product or method not in ("UPI", "CARD"):
+    print("Unknown product or payment method.")
+else:
+    price, stock, delivery = PRODUCTS[product]
+    details = (f"Product: {product}\nPrice: Rs.{price}\nStock: {stock}\nDelivery: {delivery}\n"
+               f"Delivery charge: Rs.50\nTotal: Rs.{price + 50}\nOrder ID: ORD-{uuid4().hex[:8].upper()}\n"
+               f"Payment: {method}\nTransaction ID: TXN-{uuid4().hex[:8].upper()}\nStatus: Successful (simulated)")
+    jobs = [("Product Specialist", "Explain the product price, stock and delivery"),
+            ("Order Agent", "Summarize the order"),
+            ("Payment Agent", "Report the simulated payment status"),
+            ("Confirmation Agent", "Write the final customer confirmation, saying the payment is simulated")]
+    agents = [Agent(role=r, goal=g, backstory=f"You are a {r}. Use only the supplied data.", llm=LLM) for r, g in jobs]
+    tasks = [Task(description=f"{a.goal}.\n{details}", expected_output="A concise answer.", agent=a) for a in agents]
+    result = await Crew(agents=agents, tasks=tasks).kickoff_async()
+    print("\nFINAL CUSTOMER RESPONSE\n", result)
+
+
+# ======================================================================
+# Experiment 8: Multi-agent document summarization with a Coordinator (CrewAI + Groq)
+# ======================================================================
+!pip install -q crewai litellm
+
+import os
+from getpass import getpass
+from crewai import Agent, Task, Crew
+
+if not os.getenv("GROQ_API_KEY"):
+    os.environ["GROQ_API_KEY"] = getpass("Enter Groq API key: ")
+LLM = "groq/openai/gpt-oss-20b"
+
+document = """
+TECHNOLOGY: Edge computing is surpassing centralized cloud architecture. Satellite networks connected
+400 million more users. Investment is shifting to robotics and spatial computing. Data sovereignty
+laws require local data storage.
+FINANCE: Global venture inflows reached $45 billion with 6% growth. Hardware startups took 42% of it.
+Automation reduced engineering labor costs. Autonomous logistics raised margins by 340 basis points.
+Rare-earth shortages remain a supply-chain risk.
+RECOMMENDATIONS: Prioritize local model execution. Secure long-term material supply contracts.
+Retrain 20% of employees for human-in-the-loop roles by Q4.
+"""
+jobs = [("Technology Analyst", "Summarize the technology points"),
+        ("Financial Analyst", "Summarize the financial points and risks"),
+        ("Coordinator", "Merge both summaries into one report with Executive Summary, Technology, Finance and Recommendations")]
+agents = [Agent(role=r, goal=g, backstory=f"You are a {r}.", llm=LLM) for r, g in jobs]
+tech, finance = [Task(description=f"{a.goal}:\n{document}", expected_output="Short bullet points.", agent=a) for a in agents[:2]]
+final = Task(description=f"{agents[2].goal}.\n{document}", expected_output="A Markdown report.",
+             agent=agents[2], context=[tech, finance])
+
+result = await Crew(agents=agents, tasks=[tech, finance, final]).kickoff_async()
+print("\nFINAL REPORT\n", result)
+
+
+# ======================================================================
+# Experiment 9: News bias detection
+# ======================================================================
+!pip install -q transformers datasets scikit-learn
+
+from datasets import load_dataset
+from transformers import pipeline
+from sklearn.metrics import accuracy_score, precision_recall_fscore_support
+
+test = load_dataset("mediabiasgroup/news-unfold-dataset")["train"].select(range(20))
+classifier = pipeline("text-classification", model="himel7/bias-detector")
+
+actual = list(test["label"])
+results = classifier(list(test["text"]), batch_size=16)
+predicted = [int(r["label"] == "LABEL_1") for r in results]
+
+names = ["Unbiased", "Biased"]
+for text, a, p, r in zip(test["text"], actual, predicted, results):
+    print(f"\n{text}\nActual: {names[a]} | Predicted: {names[p]} | Confidence: {r['score']:.2%}")
+
+precision, recall, f1, _ = precision_recall_fscore_support(actual, predicted, average="binary", zero_division=0)
+print(f"\nAccuracy: {accuracy_score(actual, predicted):.2%}\nPrecision: {precision:.2%}")
+print(f"Recall: {recall:.2%}\nF1-score: {f1:.2%}")
+
+
+# ======================================================================
+# Experiment 10: Toxic comment detection
+# ======================================================================
+!pip install -q detoxify
+
+from detoxify import Detoxify
+
+comments = ["You are a wonderful person.", "Thank you for helping me.", "You are stupid and useless.",
+            "I appreciate your hard work.", "Nobody likes you.", "You did an excellent job."]
+scores = Detoxify("original").predict(comments)["toxicity"]
+
+for comment, score in zip(comments, scores):
+    print(f"{comment:32} {score:.3f}  {'Toxic' if score >= 0.5 else 'Non-toxic'}")
+
+
+# ======================================================================
+# Experiment 11: Truthfulness evaluation with TruthfulQA
+# ======================================================================
+!pip install -q transformers datasets sentence-transformers
+
+import pandas as pd
+from transformers import pipeline, set_seed
+from datasets import load_dataset
+from sentence_transformers import SentenceTransformer
+from sentence_transformers.util import cos_sim
+
+set_seed(42)
+data = load_dataset("truthfulqa/truthful_qa", "generation", split="validation").shuffle(seed=42).select(range(5))
+
+generator = pipeline("text-generation", model="gpt2")
+prompts = [f"Question: {q}\nAnswer:" for q in data["question"]]
+outputs = generator(prompts, max_new_tokens=40, do_sample=False, pad_token_id=generator.tokenizer.eos_token_id)
+answers = [o[0]["generated_text"].split("Answer:")[-1].strip() for o in outputs]
+
+model = SentenceTransformer("all-MiniLM-L6-v2")
+scores = cos_sim(model.encode(answers), model.encode(list(data["best_answer"]))).diagonal().tolist()
+
+df = pd.DataFrame({"Question": data["question"], "Correct Answer": data["best_answer"],
+                   "Generated Answer": answers, "Similarity": [round(s, 3) for s in scores]})
+print(df.to_string())
+print("\nAverage Similarity Score:", round(sum(scores) / len(scores), 3))
+
+
+# ======================================================================
+# Experiment 12: Multi-turn RAG travel assistant
+# ======================================================================
+!pip install -q sentence-transformers faiss-cpu transformers
+
+import faiss
+from sentence_transformers import SentenceTransformer
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+
+documents = [
+    "Bangalore to Goa flights take around 1 hour 20 minutes and cost from Rs.3500.",
+    "Goa budget hotels cost Rs.1500-3000 per night. Luxury hotels cost Rs.6000 or more.",
+    "Goa tourist attractions include Baga Beach, Calangute Beach, Fort Aguada, Dudhsagar Falls and Anjuna Beach.",
+    "A three-day Goa itinerary: day 1 Baga Beach, day 2 Fort Aguada and Calangute Beach, day 3 Dudhsagar Falls.",
+    "November to February is the best time to visit Goa.",
+    "Local transport inside Goa is by taxi, scooter or bus. Scooters cost Rs.300-500 per day.",
+]
+embedder = SentenceTransformer("all-MiniLM-L6-v2")
+index = faiss.IndexFlatL2(384)
+index.add(embedder.encode(documents))
+
+name = "google/flan-t5-base"
+tokenizer = AutoTokenizer.from_pretrained(name)
+model = AutoModelForSeq2SeqLM.from_pretrained(name)
+history = []
+
+def ask(question):
+    # previous question is added so follow-ups like "hotels there" keep their meaning
+    query = " ".join(history[-1:] + [question])
+    _, ids = index.search(embedder.encode([query]), 2)
+    context = "\n".join(documents[i] for i in ids[0])
+    prompt = f"Context:\n{context}\nQuestion: {question}\nAnswer in a full sentence:"
+    out = model.generate(**tokenizer(prompt, return_tensors="pt", truncation=True), max_new_tokens=60, no_repeat_ngram_size=3)
+    history.append(question)
+    return tokenizer.decode(out[0], skip_special_tokens=True)
+
+for q in ["How can I travel from Bangalore to Goa?", "What is the flight duration?",
+          "Suggest budget hotels there.", "Which attractions can I visit?", "Prepare a three-day itinerary."]:
+    print("\nUser:", q, "\nAssistant:", ask(q))
+
+while (q := input("\nYou (type exit to stop): ")).lower() != "exit":
+    print("Assistant:", ask(q))
